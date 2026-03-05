@@ -437,6 +437,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.code_hash: str | None = None
         # Info to enable multiple store_output calls for epilogue subtiling
         self.store_output_ctr = itertools.count()
+        # Epilogue nodes not fused into this kernel (codegen'd separately).
+        # Populated by codegen_template_override; read by _codegen_single_template.
+        self._standalone_epilogues: list[Any] = []
         self.is_native_matmul = False
         if config.triton.native_matmul:
             for node in self.features.node_schedule:
@@ -477,7 +480,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """Override template codegen. Return None to use default flow.
 
         External template handlers (e.g. Helion) can override this method
-        to implement custom code generation.
+        to implement custom code generation.  Returns the fused source
+        code string.  Standalone epilogues (nodes not fused) should be
+        stored on ``self._standalone_epilogues`` for the caller to read.
         """
         return None
 
@@ -2069,8 +2074,15 @@ class SIMDScheduling(BaseScheduling):
         # all prologue groups should have finalized with use in template
         assert len(prologue_group) == 0
 
+        # Remove prologue-fused inputs from input_buffers so that
+        # remove_kernel_local_buffers can remove them.
+        for buf_name in kernel.prologue_fused_inputs:
+            kernel.args.input_buffers.pop(buf_name, None)
+
         # External template handlers (e.g. Helion) can override codegen
-        result = kernel.codegen_template_override(
+        # to produce fused source and a list of standalone epilogues (nodes
+        # not accepted for fusion that will be codegen'd separately later).
+        override = kernel.codegen_template_override(
             self,
             template_node,
             epilogue_nodes,
@@ -2080,93 +2092,57 @@ class SIMDScheduling(BaseScheduling):
             render,
             only_gen_src_code,
         )
-        if result is not None:
-            return result
+        if override is not None:
+            src_code = override
+        else:
+            with kernel:
+                partial_code = render()
 
-        with kernel:
-            if not only_gen_src_code:
-                # prologue nodes can only be fused if their only use is in the template,
-                # so they are necessarily not allocated
-                for node in [template_node, *epilogue_nodes]:
-                    node.mark_run()
+                num_store_subgraphs = kernel.get_store_output_count()
+                for i in range(num_store_subgraphs):
+                    subgraph_name = kernel._get_store_output_subgraph_name(i)
+                    with kernel.set_subgraph_body(subgraph_name):
+                        for node in epilogue_nodes:
+                            node.codegen(kernel.split_and_set_ranges(node.get_ranges()))
+                        kernel.cse.invalidate(OrderedSet())
 
-            partial_code = render()
+                kernel.codegen_prologues_in_subgraphs(
+                    buf_name_to_prologue_group, prologue_preserves_zero_mask
+                )
 
-            num_store_subgraphs = kernel.get_store_output_count()
-            for i in range(num_store_subgraphs):
-                subgraph_name = kernel._get_store_output_subgraph_name(i)
-                with kernel.set_subgraph_body(subgraph_name):
-                    for node in epilogue_nodes:
-                        node.codegen(kernel.split_and_set_ranges(node.get_ranges()))
-                    kernel.cse.invalidate(OrderedSet())
+            # Template hooks must be finalised after kernel.remove_kernel_local_buffers
+            # is called (this is called when the kernel context is exited above), and when
+            # the kernel handler is set (as below). This is because the hooks may add
+            # DeferredLine type lines, which preclude lines involving buffers that have
+            # been removed
 
-            for input_name, buffer in kernel.named_input_nodes.items():
-                subgraph_name = f"<LOAD_INPUT_{input_name}>"
-                if prologue_group := buf_name_to_prologue_group.get(
-                    buffer.get_name(), []
-                ):
-                    can_codegen_without_upcast = all(
-                        p_n.can_codegen_without_upcasts() for p_n in prologue_group
-                    )
+            # finalize must be called after adding epilogue above
+            with V.set_kernel_handler(kernel):
+                if not isinstance(partial_code, str):
+                    # This is used to calculate flops in TritonTemplateKernels
+                    with ir.IRNode.current_origins(template_node.node.origins):
+                        partial_code.finalize_hook("<DEF_KERNEL>")
+                    partial_code.finalize_hook("<ARGDEFS>", strict=False)
 
-                    # TODO - this doesn't work with libdevice calls, potentially other bugs
-                    # upcasting to fp32 and downcasting gives large slowdown
-                    with config.patch(
-                        "triton.codegen_upcast_to_fp32", not can_codegen_without_upcast
-                    ):
-                        with kernel.set_subgraph_body(subgraph_name):
-                            for prologue_node in prologue_group:
-                                if (
-                                    len(prologue_node.get_buffer_names()) == 1
-                                    and len(prologue_group) == 1
-                                ):
-                                    if prologue_preserves_zero_mask(prologue_node):
-                                        kernel.prologue_fused_inputs_preserve_zero |= (
-                                            prologue_node.get_buffer_names()
-                                        )
+                # TODO: Maybe unify CUTLASSTemplateKernel to also use PartialRender for flexible epilogue fusion.
 
-                                prologue_node.codegen(
-                                    kernel.split_and_set_ranges(
-                                        prologue_node.get_ranges()
-                                    )
-                                )
-                            kernel.cse.invalidate(OrderedSet())
+                for input_name in kernel.named_input_nodes:
+                    subgraph_name = f"<LOAD_INPUT_{input_name}>"
 
-        # Template hooks must be finalised after kernel.remove_kernel_local_buffers
-        # is called (this is called when the kernel context is exited above), and when
-        # the kernel handler is set (as below). This is because the hooks may add
-        # DeferredLine type lines, which preclude lines involving buffers that have
-        # been removed
+                    partial_code.finalize_hook(subgraph_name, strict=False)
 
-        # finalize must be called after adding epilogue above
-        with V.set_kernel_handler(kernel):
-            if not isinstance(partial_code, str):
-                # This is used to calculate flops in TritonTemplateKernels
-                with ir.IRNode.current_origins(template_node.node.origins):
-                    partial_code.finalize_hook("<DEF_KERNEL>")
-                partial_code.finalize_hook("<ARGDEFS>", strict=False)
+                num_store_subgraphs = kernel.get_store_output_count()
+                for i in range(num_store_subgraphs):
+                    subgraph_name = kernel._get_store_output_subgraph_name(i)
 
-            # TODO: Maybe unify CUTLASSTemplateKernel to also use PartialRender for flexible epilogue fusion.
+                    partial_code.finalize_hook(subgraph_name)
 
-            for input_name in kernel.named_input_nodes:
-                subgraph_name = f"<LOAD_INPUT_{input_name}>"
-
-                partial_code.finalize_hook(subgraph_name, strict=False)
-
-            num_store_subgraphs = kernel.get_store_output_count()
-            for i in range(num_store_subgraphs):
-                subgraph_name = kernel._get_store_output_subgraph_name(i)
-
-                partial_code.finalize_hook(subgraph_name)
-
-            if isinstance(partial_code, str):
-                src_code = partial_code
-            else:
-                # Ensure all hooks are finalized before the kernel is defined.
-                # Note: some of these hooks may have been registered by a kernel subclass
-                src_code = partial_code.finalize_remaining()
-
-            node_schedule = [*prologue_nodes, template_node, *epilogue_nodes]
+                if isinstance(partial_code, str):
+                    src_code = partial_code
+                else:
+                    # Ensure all hooks are finalized before the kernel is defined.
+                    # Note: some of these hooks may have been registered by a kernel subclass
+                    src_code = partial_code.finalize_remaining()
 
             if config.benchmark_kernel:
                 num_gb = kernel.estimate_kernel_num_bytes() / 1e9
@@ -2176,12 +2152,29 @@ class SIMDScheduling(BaseScheduling):
                     f"{kernel.codegen_kernel_benchmark(num_gb).getvalue()}"
                 )
 
-            if only_gen_src_code:
-                return src_code
+        node_schedule = [*prologue_nodes, template_node, *epilogue_nodes]
 
-            kernel.kernel_name = self.define_kernel(src_code, node_schedule, kernel)
+        if only_gen_src_code:
+            return src_code
 
-            return kernel
+        # Unified mark_run for both the override and standard paths.
+        # Allocates output buffers for all fused nodes (codegen_allocation
+        # uses DeferredLine, so buffers later added to V.graph.removed_buffers
+        # by remove_kernel_local_buffers are correctly suppressed).
+        # Standalone epilogues are excluded — they will be codegen'd separately.
+        standalone_epilogues = kernel._standalone_epilogues
+        standalone_set = set(id(n) for n in standalone_epilogues)
+        with V.set_kernel_handler(kernel):
+            template_node.mark_run()
+            for node in epilogue_nodes:
+                if id(node) not in standalone_set:
+                    node.mark_run()
+            for node in prologue_nodes:
+                node.mark_run()
+
+        kernel.kernel_name = self.define_kernel(src_code, node_schedule, kernel)
+
+        return kernel
 
     def _get_multikernel_shapes(
         self, node: MultiTemplateBuffer
